@@ -987,7 +987,7 @@ class QuickSearchDialog(QDialog):
 class MusicScoreViewer(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Pro Score Viewer")
+        self.setWindowTitle("Simple PDF Viewer")
 
         screen = QApplication.primaryScreen()
         if screen:
