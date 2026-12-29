@@ -4,6 +4,10 @@ import json
 import shutil
 import collections
 import fitz  # PyMuPDF
+
+# PyMuPDF 안티앨리어싱 최대치 설정 (악보 오선/작은 글씨 선명도 향상)
+fitz.TOOLS.set_aa_level(8)
+
 from PyQt6.QtWidgets import (
     QApplication,
     QMainWindow,
@@ -53,7 +57,12 @@ from PyQt6.QtCore import (
     QMutexLocker,
 )
 
-SETTINGS_FILE = "viewer_config.json"
+if getattr(sys, "frozen", False):
+    BASE_DIR = os.path.dirname(sys.executable)
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+SETTINGS_FILE = os.path.join(BASE_DIR, "viewer_config.json")
 DEFAULT_MUSIC_DIR = ""
 
 SVG_ICONS = {
@@ -663,8 +672,8 @@ class RenderWorker(QThread):
             new_queue = []
             existing_p = set()
             for req in requests:
-                p_idx, zoom, dpr, tag = req
-                new_queue.append(("render", (p_idx, zoom, dpr, tag), session_id))
+                p_idx = req[0]
+                new_queue.append(("render", req, session_id))
                 existing_p.add(p_idx)
 
             for op, payload, sid in self.queue:
@@ -878,13 +887,17 @@ class RenderWorker(QThread):
                 continue
 
             if op == "render":
-                page_idx, zoom, dpr, tag = payload
+                page_idx, logical_w, logical_h, zoom, dpr, tag = payload
                 with QMutexLocker(self.mutex):
                     if not self.doc or page_idx < 0 or page_idx >= len(self.doc):
                         continue
                     try:
                         page = self.doc[page_idx]
-                        mat = fitz.Matrix(zoom * 1.3, zoom * 1.3)
+                        # 2배 고해상도 슈퍼샘플링 (모니터 물리 픽셀 기준 2x)
+                        phys_w = max(10, int(round(logical_w * dpr)))
+                        phys_h = max(10, int(round(logical_h * dpr)))
+                        supersample = 2.0
+                        mat = fitz.Matrix(zoom * supersample, zoom * supersample)
                         pix = page.get_pixmap(
                             matrix=mat,
                             colorspace=fitz.csRGB,
@@ -893,19 +906,27 @@ class RenderWorker(QThread):
                         )
                         if session_id != self.session_id:
                             continue
-                        inv = self.invert_colors
-                        if inv:
+                        if self.invert_colors:
                             pix.invert_iro()
-                        img = QImage(
+
+                        raw_img = QImage(
                             pix.samples,
                             pix.width,
                             pix.height,
                             pix.stride,
                             QImage.Format.Format_RGB888,
                         ).copy()
-                        img.setDevicePixelRatio(dpr * 1.3)
+
+                        # 최고 품질 필터(SmoothTransformation)로 정확한 물리 픽셀에 1:1 매칭
+                        sharp_img = raw_img.scaled(
+                            phys_w,
+                            phys_h,
+                            Qt.AspectRatioMode.KeepAspectRatio,
+                            Qt.TransformationMode.SmoothTransformation,
+                        )
+                        sharp_img.setDevicePixelRatio(dpr)
                         self.rendered.emit(
-                            self.doc_path, session_id, page_idx, img, tag
+                            self.doc_path, session_id, page_idx, sharp_img, tag
                         )
                     except Exception:
                         pass
@@ -985,8 +1006,9 @@ class QuickSearchDialog(QDialog):
 
 
 class MusicScoreViewer(QMainWindow):
-    def __init__(self):
+    def __init__(self, startup_pdf=None):
         super().__init__()
+        self.startup_pdf = startup_pdf
         self.setWindowTitle("Simple PDF Viewer")
 
         screen = QApplication.primaryScreen()
@@ -1028,6 +1050,11 @@ class MusicScoreViewer(QMainWindow):
 
         self.lru_cache = collections.OrderedDict()
         self.max_cache_size = 40
+
+        # 실시간 줌 프리뷰 & 2쪽 동시 교체 버퍼
+        self.base_left_pixmap = None
+        self.base_right_pixmap = None
+        self.pending_render_results = {}
 
         self.worker = RenderWorker()
         self.worker.invert_colors = self.is_dark_mode
@@ -1524,6 +1551,7 @@ class MusicScoreViewer(QMainWindow):
         self.page_layout = QHBoxLayout(self.page_container)
         self.page_layout.setContentsMargins(0, 0, 0, 0)
         self.page_layout.setSpacing(0)
+        self.page_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self.empty_hint_label = QLabel()
         self.empty_hint_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1884,7 +1912,25 @@ class MusicScoreViewer(QMainWindow):
             self.status_label.setText(self.tr("no_score"))
 
     def initial_startup(self):
-        # Preserve saved file list even if the user removed all items ([])
+        # 1) 윈도우에서 PDF를 더블클릭해서 실행한 경우
+        if self.startup_pdf and os.path.isfile(self.startup_pdf):
+            folder = os.path.dirname(os.path.abspath(self.startup_pdf))
+            fname = os.path.basename(self.startup_pdf)
+            self.music_dir = folder
+
+            if "file_list" in self.config and self.config["file_list"] is not None:
+                self.file_list.clear()
+                self.file_list.addItems(self.custom_file_list)
+
+            matches = self.file_list.findItems(fname, Qt.MatchFlag.MatchExactly)
+            if matches:
+                self.file_list.setCurrentItem(matches[0])
+            else:
+                self.file_list.addItem(fname)
+                self.file_list.setCurrentRow(self.file_list.count() - 1)
+            return
+
+        # 2) 평소처럼 뷰어를 직접 실행한 경우
         if "file_list" in self.config and self.config["file_list"] is not None:
             self.file_list.clear()
             self.file_list.addItems(self.custom_file_list)
@@ -1964,11 +2010,11 @@ class MusicScoreViewer(QMainWindow):
 
     def reset_zoom(self):
         self.user_zoom = 1.0
-        self.clear_cache()
-        self.queue_render()
+        self.apply_live_zoom_preview()
 
     def clear_cache(self):
         self.lru_cache.clear()
+        self.pending_render_results.clear()
 
     def switch_file(self, filename):
         if not filename:
@@ -1992,6 +2038,8 @@ class MusicScoreViewer(QMainWindow):
         self.save_status_label.setText("")
 
         self.clear_cache()
+        self.base_left_pixmap = None
+        self.base_right_pixmap = None
         self.total_pages = 0
         self.current_page = self.page_history.get(filename, 0)
         self.user_zoom = 1.0
@@ -2039,6 +2087,49 @@ class MusicScoreViewer(QMainWindow):
         dpr = self.devicePixelRatio()
         return base_scale * self.user_zoom * dpr, dpr
 
+    def _apply_pixmap_to_label(self, label, pixmap):
+        dpr = pixmap.devicePixelRatio() or 1.0
+        label.setFixedSize(
+            int(round(pixmap.width() / dpr)),
+            int(round(pixmap.height() / dpr)),
+        )
+        label.setPixmap(pixmap)
+
+    def apply_live_zoom_preview(self):
+        """드래그/휠 중에는 PDF 재렌더링 없이 기존 픽스맵을 양쪽 동시에 즉시 스케일링"""
+        if self.total_pages == 0:
+            return
+        zoom, dpr = self.get_render_params()
+        target_w = max(10, int(round(self.page_base_width * zoom / dpr)))
+        target_h = max(10, int(round(self.page_base_height * zoom / dpr)))
+
+        if self.base_left_pixmap and not self.base_left_pixmap.isNull():
+            scaled_l = self.base_left_pixmap.scaled(
+                int(round(target_w * dpr)),
+                int(round(target_h * dpr)),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.FastTransformation,
+            )
+            scaled_l.setDevicePixelRatio(dpr)
+            self._apply_pixmap_to_label(self.left_page, scaled_l)
+
+        if (
+            self.is_two_page
+            and self.base_right_pixmap
+            and not self.base_right_pixmap.isNull()
+        ):
+            scaled_r = self.base_right_pixmap.scaled(
+                int(round(target_w * dpr)),
+                int(round(target_h * dpr)),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.FastTransformation,
+            )
+            scaled_r.setDevicePixelRatio(dpr)
+            self._apply_pixmap_to_label(self.right_page, scaled_r)
+
+        # 드래그/휠이 멈춘 뒤 150ms 후에 딱 한 번만 고화질로 재렌더링
+        self.render_debounce_timer.start(150)
+
     def update_status_display(self):
         lp = self.current_page
         rp = self.current_page + 1
@@ -2059,21 +2150,30 @@ class MusicScoreViewer(QMainWindow):
         self.right_page.page_idx = (
             rp if (self.is_two_page and rp < self.total_pages) else -1
         )
+        self.pending_render_results.clear()
 
         left_cached = self.lru_cache.get((self.current_file, lp))
-        if left_cached:
-            self.left_page.setPixmap(left_cached)
-            self.lru_cache.move_to_end((self.current_file, lp))
+        right_cached = (
+            self.lru_cache.get((self.current_file, rp))
+            if (self.is_two_page and rp < self.total_pages)
+            else None
+        )
 
-        if self.is_two_page:
-            if rp < self.total_pages:
-                right_cached = self.lru_cache.get((self.current_file, rp))
-                if right_cached:
-                    self.right_page.setPixmap(right_cached)
-                    self.lru_cache.move_to_end((self.current_file, rp))
-            else:
-                self.right_page.clear()
+        # 캐시에 둘 다 있으면 즉시 동시에 교체
+        if self.is_two_page and rp < self.total_pages:
+            if left_cached and right_cached:
+                self.base_left_pixmap = left_cached
+                self.base_right_pixmap = right_cached
+                self._apply_pixmap_to_label(self.left_page, left_cached)
+                self._apply_pixmap_to_label(self.right_page, right_cached)
+                self.lru_cache.move_to_end((self.current_file, lp))
+                self.lru_cache.move_to_end((self.current_file, rp))
         else:
+            if left_cached:
+                self.base_left_pixmap = left_cached
+                self.base_right_pixmap = None
+                self._apply_pixmap_to_label(self.left_page, left_cached)
+                self.lru_cache.move_to_end((self.current_file, lp))
             self.right_page.clear()
 
         self.render_debounce_timer.start(15)
@@ -2083,17 +2183,18 @@ class MusicScoreViewer(QMainWindow):
             return
 
         zoom, dpr = self.get_render_params()
+        logical_w = max(10, int(round(self.page_base_width * zoom / dpr)))
+        logical_h = max(10, int(round(self.page_base_height * zoom / dpr)))
+
         lp = self.current_page
         rp = self.current_page + 1
 
-        requests = []
+        # 실제 재렌더링 시점에 캐시 갱신 (줌 프리뷰 중에는 캐시 보존)
+        self.clear_cache()
 
-        if (self.current_file, lp) not in self.lru_cache:
-            requests.append((lp, zoom, dpr, "left"))
-
+        requests = [(lp, logical_w, logical_h, zoom, dpr, "left")]
         if self.is_two_page and rp < self.total_pages:
-            if (self.current_file, rp) not in self.lru_cache:
-                requests.append((rp, zoom, dpr, "right"))
+            requests.append((rp, logical_w, logical_h, zoom, dpr, "right"))
 
         step = 2 if self.is_two_page else 1
         preload_pages = [
@@ -2107,11 +2208,8 @@ class MusicScoreViewer(QMainWindow):
         ]
 
         for p in preload_pages:
-            if (
-                0 <= p < self.total_pages
-                and (self.current_file, p) not in self.lru_cache
-            ):
-                requests.append((p, zoom, dpr, "preload"))
+            if 0 <= p < self.total_pages and p not in (lp, rp):
+                requests.append((p, logical_w, logical_h, zoom, dpr, "preload"))
 
         if requests:
             self.worker.request_pages_batch(requests, self.session_id)
@@ -2130,10 +2228,24 @@ class MusicScoreViewer(QMainWindow):
         if len(self.lru_cache) > self.max_cache_size:
             self.lru_cache.popitem(last=False)
 
-        if page_idx == self.current_page:
-            self.left_page.setPixmap(pixmap)
-        elif self.is_two_page and page_idx == self.current_page + 1:
-            self.right_page.setPixmap(pixmap)
+        lp = self.current_page
+        rp = self.current_page + 1
+
+        # 2쪽 보기이고 오른쪽 페이지가 존재하는 경우: 둘 다 도착할 때까지 대기 후 동시 교체
+        if self.is_two_page and rp < self.total_pages:
+            if page_idx in (lp, rp):
+                self.pending_render_results[page_idx] = pixmap
+            if lp in self.pending_render_results and rp in self.pending_render_results:
+                self.base_left_pixmap = self.pending_render_results.pop(lp)
+                self.base_right_pixmap = self.pending_render_results.pop(rp)
+                self._apply_pixmap_to_label(self.left_page, self.base_left_pixmap)
+                self._apply_pixmap_to_label(self.right_page, self.base_right_pixmap)
+        else:
+            if page_idx == lp:
+                self.base_left_pixmap = pixmap
+                self._apply_pixmap_to_label(self.left_page, pixmap)
+                if not self.is_two_page or rp >= self.total_pages:
+                    self.base_right_pixmap = None
 
     def next_pages(self):
         step = 2 if self.is_two_page else 1
@@ -2149,9 +2261,11 @@ class MusicScoreViewer(QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.resize_timer.start(50)
+        self.resize_timer.start(80)
 
     def on_resize_debounced(self):
+        if self.total_pages == 0:
+            return
         self.clear_cache()
         self.queue_render()
 
@@ -2163,8 +2277,7 @@ class MusicScoreViewer(QMainWindow):
                 if delta > 0
                 else max(0.5, self.user_zoom - 0.1)
             )
-            self.clear_cache()
-            self.queue_render()
+            self.apply_live_zoom_preview()
             event.accept()
             return
 
@@ -2191,8 +2304,7 @@ class MusicScoreViewer(QMainWindow):
                 0.5, min(3.0, self.user_zoom * (1.0 + delta_y * 0.005))
             )
             self.drag_start_pos = event.pos()
-            self.clear_cache()
-            self.queue_render()
+            self.apply_live_zoom_preview()
             event.accept()
         else:
             super().mouseMoveEvent(event)
@@ -2226,6 +2338,9 @@ class MusicScoreViewer(QMainWindow):
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
-    viewer = MusicScoreViewer()
+    startup_pdf = None
+    if len(sys.argv) > 1 and sys.argv[1].lower().endswith(".pdf"):
+        startup_pdf = sys.argv[1]
+    viewer = MusicScoreViewer(startup_pdf=startup_pdf)
     viewer.show()
     sys.exit(app.exec())
